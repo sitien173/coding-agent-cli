@@ -294,18 +294,18 @@ def test_parser_overlapping_tools_correlated_by_step_index() -> None:
 
     assert started[0].tool == "run_command"
     assert started[0].activity == "command"
-    assert started[0].entity_id is None
+    assert started[0].entity_id == "2"
     assert started[1].tool == "read_file"
     assert started[1].activity == "tool_call"
-    assert started[1].entity_id is None
+    assert started[1].entity_id == "4"
 
     assert completed[0].tool == "read_file"
-    assert completed[0].entity_id is None
+    assert completed[0].entity_id == "4"
     assert completed[0].status == "completed"
     assert completed[0].output == "file contents"
 
     assert completed[1].tool == "run_command"
-    assert completed[1].entity_id is None
+    assert completed[1].entity_id == "2"
     assert completed[1].status == "completed"
     assert completed[1].output == "hi\n"
 
@@ -341,7 +341,7 @@ def test_parser_unevidenced_tool_error_field_yields_unknown_status() -> None:
     completed = [e for e in done if isinstance(e, ToolCompleted)]
     assert len(completed) == 1
     assert completed[0].tool == "run_command"
-    assert completed[0].entity_id is None
+    assert completed[0].entity_id == "2"
     assert completed[0].status == "unknown"
     assert completed[0].output == "boom"
 
@@ -568,3 +568,14 @@ def test_replay_truncation_keeps_partial_text(scenario: str) -> None:
     for n in range(1, delta_count + 1):
         _, truncated = replay_truncated(AgyParser(), "agy", _AGY_VERSION, scenario, after_text_deltas=n)
         assert truncated.text != ""
+
+
+@pytest.mark.parametrize("scenario", ["shell", "edit"])
+def test_replay_recorded_agy_tool_events_share_non_empty_entity_id(scenario: str) -> None:
+    events, _ = replay(AgyParser(), "agy", _AGY_VERSION, scenario)
+    started = [e for e in events if isinstance(e, ToolStarted)]
+    completed = [e for e in events if isinstance(e, ToolCompleted)]
+
+    assert started
+    assert all(e.entity_id for e in started)
+    assert [e.entity_id for e in started] == [e.entity_id for e in completed]

@@ -152,6 +152,7 @@ class AgyParser:
         tool_info_raw = update.get("tool_info")
         tool_info: dict[str, Any] = tool_info_raw if isinstance(tool_info_raw, dict) else {}
         step_key = _step_key(update)
+        entity_id = str(step_key) if step_key is not None else None
         state = update.get("state")
         if state == "ACTIVE":
             if step_key is not None and step_key in self._active_tools:
@@ -165,6 +166,7 @@ class AgyParser:
                     tool=tool_name,
                     activity=activity,
                     input=tool_info.get("parameters"),
+                    entity_id=entity_id,
                 )
             )
         elif state == "DONE" or (step_key is not None and step_key in self._active_tools):
@@ -182,7 +184,7 @@ class AgyParser:
                 "unknown" if has_unevidenced_status or state != "DONE" else "completed"
             )
             output: JsonValue | None = tool_info.get("output")
-            events.append(ToolCompleted(tool=tool_name, status=status, output=output))
+            events.append(ToolCompleted(tool=tool_name, status=status, output=output, entity_id=entity_id))
 
     def feed_json(self, obj: dict[str, Any]) -> Iterable[Event]:
         events: list[Event] = []
