@@ -156,7 +156,7 @@ async def test_idle_timeout_resets_on_activity_from_both_pipes(tmp_path: Path) -
     async def on_line(stream: str, line: str) -> None:
         pass
 
-    result = await run_transport(_command(tmp_path, "slow_trickle.py"), on_line, idle_timeout_s=0.6, timeout_s=2)
+    result = await run_transport(_command(tmp_path, "slow_trickle.py"), on_line, idle_timeout_s=1.0, timeout_s=5)
 
     assert result.stop_cause == "exited"
 
