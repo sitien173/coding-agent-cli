@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -114,6 +115,7 @@ class ClaudeParser:
         self._streamed_thinking: dict[str, dict[int, str]] = {}
         self._pending_tools: dict[str, tuple[str, Any]] = {}
         self._seen_tools: set[str] = set()
+        self._tool_blocks: dict[int, tuple[str, str, list[str]]] = {}
         self._message_usage: dict[str, _TurnTokens] = {}
         self._total_usage: _TurnTokens | None = None
         self._latest_context_used: int | None = None
@@ -218,10 +220,31 @@ class ClaudeParser:
             msg_id = message.get("id") if isinstance(message, dict) else None
             self._active_message_id = msg_id if isinstance(msg_id, str) and msg_id else None
             self._message_open = True
+            self._tool_blocks.clear()
             events.append(MessageStarted(entity_id=self._active_message_id))
             if isinstance(message, dict):
                 self._record_model(message.get("model"))
                 self._record_usage(self._msg_key(self._active_message_id), message.get("usage"), events)
+        elif kind == "content_block_start":
+            block = event.get("content_block")
+            raw_index = event.get("index")
+            if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(raw_index, int):
+                tool_id, tool_name = block.get("id"), block.get("name")
+                if isinstance(tool_id, str) and tool_id and isinstance(tool_name, str) and tool_name:
+                    self._tool_blocks[raw_index] = (tool_id, tool_name, [])
+        elif kind == "content_block_stop":
+            raw_index = event.get("index")
+            tool_block = self._tool_blocks.pop(raw_index, None) if isinstance(raw_index, int) else None
+            if tool_block is not None:
+                tool_id, tool_name, chunks = tool_block
+                if tool_id not in self._seen_tools:
+                    try:
+                        tool_input = json.loads("".join(chunks))
+                    except (ValueError, RecursionError):
+                        # Malformed or too deeply nested input leaves the start to the assistant record.
+                        return
+                    if isinstance(tool_input, dict):
+                        self._start_tool(tool_id, tool_name, tool_input, events)
         elif kind == "content_block_delta":
             delta = event.get("delta")
             if not isinstance(delta, dict):
@@ -239,6 +262,10 @@ class ClaudeParser:
                     blocks = self._streamed_text.setdefault(key, {})
                     blocks[index] = blocks.get(index, "") + text
                     events.append(TextDelta(text=text, entity_id=self._active_message_id))
+            elif delta_type == "input_json_delta":
+                partial = delta.get("partial_json")
+                if isinstance(partial, str) and index in self._tool_blocks:
+                    self._tool_blocks[index][2].append(partial)
             elif delta_type == "thinking_delta":
                 thinking = delta.get("thinking")
                 if isinstance(thinking, str) and thinking:
@@ -255,6 +282,13 @@ class ClaudeParser:
             self._record_usage(self._msg_key(self._active_message_id), event.get("usage"), events)
         elif kind == "message_stop":
             self._close_open_message(events)
+
+    def _start_tool(self, tid: str | None, tool_name: str, tool_input: Any, events: list[Event]) -> None:
+        if tid is not None:
+            self._seen_tools.add(tid)
+            self._pending_tools[tid] = (tool_name, tool_input)
+        activity: Literal["command", "tool_call"] = "command" if tool_name == "Bash" else "tool_call"
+        events.append(ToolStarted(tool=tool_name, activity=activity, input=tool_input, entity_id=tid))
 
     def _handle_assistant(self, obj: dict[str, Any], events: list[Event]) -> None:
         message = obj.get("message")
@@ -293,21 +327,14 @@ class ClaudeParser:
                         if delta:
                             events.append(ReasoningDelta(text=delta, entity_id=msg_id))
                 elif btype == "tool_use":
-                    # ToolStarted.input is read from assistant tool_use blocks because
-                    # stream_event content_block_start carries an empty input dict.
+                    # Fallback start: the streamed tool_use input was absent, malformed, or not yet closed.
                     tool_id = block.get("id")
                     tool_name = block.get("name")
                     if isinstance(tool_name, str) and tool_name:
                         tid = tool_id if isinstance(tool_id, str) and tool_id else None
                         if tid is not None and tid in self._seen_tools:
                             continue
-                        if tid is not None:
-                            self._seen_tools.add(tid)
-                            self._pending_tools[tid] = (tool_name, block.get("input"))
-                        activity: Literal["command", "tool_call"] = "command" if tool_name == "Bash" else "tool_call"
-                        events.append(
-                            ToolStarted(tool=tool_name, activity=activity, input=block.get("input"), entity_id=tid)
-                        )
+                        self._start_tool(tid, tool_name, block.get("input"), events)
 
         if opened_here:
             self._close_open_message(events)

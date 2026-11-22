@@ -569,3 +569,188 @@ def test_parser_dedups_each_text_block_in_one_message(tmp_path: Path) -> None:
     events = [event for record in records for event in parser.feed_json(record)]
 
     assert [e.text for e in events if isinstance(e, TextDelta)] == ["A", "B"]
+
+
+def _stream(event: dict[str, object]) -> dict[str, object]:
+    return {"type": "stream_event", "session_id": "s-1", "event": event}
+
+
+def _tool_block_records(chunks: list[str], *, index: int = 0, tool_id: str = "tool-1") -> list[dict[str, object]]:
+    start = {"type": "tool_use", "id": tool_id, "name": "Write", "input": {}}
+    records = [_stream({"type": "content_block_start", "index": index, "content_block": start})]
+    for chunk in chunks:
+        delta = {"type": "input_json_delta", "partial_json": chunk}
+        records.append(_stream({"type": "content_block_delta", "index": index, "delta": delta}))
+    return records
+
+
+def _stop(index: int = 0) -> dict[str, object]:
+    return _stream({"type": "content_block_stop", "index": index})
+
+
+def _assistant_tool(tool_input: dict[str, object], tool_id: str = "tool-1") -> dict[str, object]:
+    block = {"type": "tool_use", "id": tool_id, "name": "Write", "input": tool_input}
+    return {"type": "assistant", "session_id": "s-1", "message": {"id": "msg-1", "content": [block]}}
+
+
+def _feed(tmp_path: Path, records: list[dict[str, object]]) -> list[object]:
+    parser = ClaudeDriver().parser(_make_request(tmp_path))
+    return [event for record in records for event in parser.feed_json(record)]
+
+
+def _message_start() -> dict[str, object]:
+    return _stream({"type": "message_start", "message": {"id": "msg-1"}})
+
+
+def test_parser_tool_started_emitted_at_content_block_stop_before_assistant(tmp_path: Path) -> None:
+    records = [
+        _message_start(),
+        *_tool_block_records(["", '{"file_path": "a.txt", ', '"content": "hi"}']),
+        _stop(),
+        _assistant_tool({"file_path": "a.txt", "content": "hi"}),
+    ]
+    parser = ClaudeDriver().parser(_make_request(tmp_path))
+    started_at: list[int] = []
+    for position, record in enumerate(records):
+        started_at.extend(position for e in parser.feed_json(record) if isinstance(e, ToolStarted))
+
+    assert started_at == [records.index(_stop())]
+    events = _feed(tmp_path, records)
+    started = [e for e in events if isinstance(e, ToolStarted)]
+    assert len(started) == 1
+    assert started[0].tool == "Write"
+    assert started[0].entity_id == "tool-1"
+    assert started[0].input == {"file_path": "a.txt", "content": "hi"}
+
+
+def test_parser_tool_started_not_duplicated_when_assistant_precedes_stop(tmp_path: Path) -> None:
+    records = [
+        _message_start(),
+        *_tool_block_records(['{"file_path": "a.txt"}']),
+        _assistant_tool({"file_path": "a.txt"}),
+        _stop(),
+    ]
+    started = [e for e in _feed(tmp_path, records) if isinstance(e, ToolStarted)]
+
+    assert len(started) == 1
+    assert started[0].input == {"file_path": "a.txt"}
+
+
+def test_parser_malformed_tool_json_falls_back_to_assistant_start(tmp_path: Path) -> None:
+    records = [
+        _message_start(),
+        *_tool_block_records(['{"file_path": "a.tx']),
+        _stop(),
+        _assistant_tool({"file_path": "a.txt"}),
+    ]
+    started = [e for e in _feed(tmp_path, records) if isinstance(e, ToolStarted)]
+
+    assert len(started) == 1
+    assert started[0].input == {"file_path": "a.txt"}
+
+
+def test_parser_missing_content_block_stop_falls_back_to_assistant_start(tmp_path: Path) -> None:
+    records = [
+        _message_start(),
+        *_tool_block_records(['{"file_path": "a.txt"}']),
+        _assistant_tool({"file_path": "a.txt"}),
+    ]
+    started = [e for e in _feed(tmp_path, records) if isinstance(e, ToolStarted)]
+
+    assert len(started) == 1
+    assert started[0].input == {"file_path": "a.txt"}
+
+
+def test_parser_resets_tool_accumulation_per_message(tmp_path: Path) -> None:
+    text_start = {"type": "text", "text": ""}
+    records = [
+        _message_start(),
+        *_tool_block_records(['{"file_path": "a.txt"}'], index=1),
+        _message_start(),
+        _stream({"type": "content_block_start", "index": 1, "content_block": text_start}),
+        _stop(1),
+    ]
+    started = [e for e in _feed(tmp_path, records) if isinstance(e, ToolStarted)]
+
+    assert started == []
+
+
+def test_parser_two_tools_in_one_assistant_record_between_stops(tmp_path: Path) -> None:
+    blocks = [
+        {"type": "tool_use", "id": "tool-1", "name": "Write", "input": {"file_path": "a.txt"}},
+        {"type": "tool_use", "id": "tool-2", "name": "Write", "input": {"file_path": "b.txt"}},
+    ]
+    assistant = {"type": "assistant", "session_id": "s-1", "message": {"id": "msg-1", "content": blocks}}
+    records = [
+        _message_start(),
+        *_tool_block_records(['{"file_path": "a.txt"}'], index=0, tool_id="tool-1"),
+        *_tool_block_records(['{"file_path": "b.txt"}'], index=1, tool_id="tool-2"),
+        _stop(0),
+        assistant,
+        _stop(1),
+    ]
+    started = [e for e in _feed(tmp_path, records) if isinstance(e, ToolStarted)]
+
+    assert sorted((e.entity_id, e.input["file_path"]) for e in started) == [("tool-1", "a.txt"), ("tool-2", "b.txt")]
+
+
+def test_parser_parallel_tool_blocks_with_interleaved_text_and_out_of_order_stops(tmp_path: Path) -> None:
+    text_start = {"type": "text", "text": ""}
+    text_delta = {"type": "text_delta", "text": "hi"}
+    records = [
+        _message_start(),
+        _stream({"type": "content_block_start", "index": 0, "content_block": text_start}),
+        *_tool_block_records(['{"file_path": "a.', 'txt"}'], index=1, tool_id="tool-1"),
+        _stream({"type": "content_block_delta", "index": 0, "delta": text_delta}),
+        *_tool_block_records(['{"file_path": "b.txt"}'], index=2, tool_id="tool-2"),
+        _stop(2),
+        _stop(0),
+        _stop(1),
+        _assistant_tool({"file_path": "a.txt"}, "tool-1"),
+        _assistant_tool({"file_path": "b.txt"}, "tool-2"),
+    ]
+    started = [e for e in _feed(tmp_path, records) if isinstance(e, ToolStarted)]
+
+    assert [(e.entity_id, e.input["file_path"]) for e in started] == [("tool-2", "b.txt"), ("tool-1", "a.txt")]
+
+
+def test_parser_deeply_nested_tool_json_falls_back_to_assistant_start(tmp_path: Path) -> None:
+    records = [
+        _message_start(),
+        *_tool_block_records(["[" * 100_000]),
+        _stop(),
+        _assistant_tool({"file_path": "a.txt"}),
+    ]
+    started = [e for e in _feed(tmp_path, records) if isinstance(e, ToolStarted)]
+
+    assert [e.input for e in started] == [{"file_path": "a.txt"}]
+
+
+@pytest.mark.parametrize("scenario", ["shell", "edit"])
+def test_replay_recorded_claude_tool_starts_once_per_id_with_full_input(scenario: str, tmp_path: Path) -> None:
+    path = FIXTURES / "claude" / "2.1.296" / f"{scenario}.stdout.jsonl"
+    # Recorded streams place the assistant record before content_block_stop, and the scrubbed
+    # input_json_delta text differs from the assistant input, so the assistant record is the reference.
+    expected: dict[str, object] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        record = json.loads(line)
+        if record.get("type") == "assistant":
+            for block in record["message"]["content"]:
+                if block["type"] == "tool_use":
+                    expected[block["id"]] = block["input"]
+
+    events, _ = replay(ClaudeDriver().parser(_make_request(tmp_path)), "claude", "2.1.296", scenario)
+    started = [e for e in events if isinstance(e, ToolStarted)]
+    completed = [e for e in events if isinstance(e, ToolCompleted)]
+
+    assert expected
+    assert [e.entity_id for e in started] == list(expected)
+    assert {e.entity_id: e.input for e in started} == expected
+    for tool in started:
+        assert events.index(tool) < events.index(next(c for c in completed if c.entity_id == tool.entity_id))
+
+
+def test_parser_assistant_only_stream_still_emits_tool_start(tmp_path: Path) -> None:
+    started = [e for e in _feed(tmp_path, [_assistant_tool({"file_path": "a.txt"})]) if isinstance(e, ToolStarted)]
+
+    assert [(e.entity_id, e.input) for e in started] == [("tool-1", {"file_path": "a.txt"})]
