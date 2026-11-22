@@ -235,14 +235,16 @@ class ClaudeParser:
         elif kind == "content_block_stop":
             raw_index = event.get("index")
             tool_block = self._tool_blocks.pop(raw_index, None) if isinstance(raw_index, int) else None
-            if tool_block is not None and tool_block[0] not in self._seen_tools:
-                try:
-                    tool_input = json.loads("".join(tool_block[2]))
-                except ValueError:
-                    return
-                # A malformed or non-object input leaves the start to the assistant record.
-                if isinstance(tool_input, dict):
-                    self._start_tool(tool_block[0], tool_block[1], tool_input, events)
+            if tool_block is not None:
+                tool_id, tool_name, chunks = tool_block
+                if tool_id not in self._seen_tools:
+                    try:
+                        tool_input = json.loads("".join(chunks))
+                    except (ValueError, RecursionError):
+                        # Malformed or too deeply nested input leaves the start to the assistant record.
+                        return
+                    if isinstance(tool_input, dict):
+                        self._start_tool(tool_id, tool_name, tool_input, events)
         elif kind == "content_block_delta":
             delta = event.get("delta")
             if not isinstance(delta, dict):

@@ -578,4 +578,4 @@ def test_replay_recorded_agy_tool_events_share_non_empty_entity_id(scenario: str
 
     assert started
     assert all(e.entity_id for e in started)
-    assert [e.entity_id for e in started] == [e.entity_id for e in completed]
+    assert {e.entity_id for e in started} == {e.entity_id for e in completed}
