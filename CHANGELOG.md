@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/sitien173/coding-agent-cli/compare/v0.2.2...v0.2.3) (2026-11-22)
+
+
+### Bug Fixes
+
+* pair tool start and completion events in claude and agy drivers ([#4](https://github.com/sitien173/coding-agent-cli/issues/4)) ([c7e8d53](https://github.com/sitien173/coding-agent-cli/commit/c7e8d53f5fdaaa3df6673f500f15c4ee6f0ebacb))
+
 ## [0.2.2](https://github.com/sitien173/coding-agent-cli/compare/v0.2.1...v0.2.2) (2026-11-15)
 
 
