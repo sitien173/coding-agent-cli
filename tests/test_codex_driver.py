@@ -1110,7 +1110,8 @@ _TAIL_BYTES = 2 * 1024 * 1024
 
 
 def test_read_rollout_opens_without_blocking_on_fifo_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if not hasattr(os, "O_NONBLOCK"):
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not nonblock:
         pytest.skip("platform has no O_NONBLOCK")
     path = _write_rollout(tmp_path / "codex_home")
     flags_seen: list[int] = []
@@ -1123,7 +1124,7 @@ def test_read_rollout_opens_without_blocking_on_fifo_paths(tmp_path: Path, monke
     monkeypatch.setattr(os, "open", recording_open)
     assert _read_rollout(str(path)) is not None
     assert flags_seen
-    assert all(flags & os.O_NONBLOCK for flags in flags_seen)
+    assert all(flags & nonblock for flags in flags_seen)
 
 
 def test_read_rollout_large_file_without_newline_in_header_gives_none(
