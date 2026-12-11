@@ -28,9 +28,24 @@ RAY_LABELED_RE = re.compile(
     rf"(cf-ray{_OPTIONAL_QUOTE}\s*[:=]\s*{_OPTIONAL_QUOTE})[0-9a-f]{{16}}(?:-[A-Za-z]{{3}})?", re.IGNORECASE
 )
 RAY_BARE_RE = re.compile(r"\b[0-9a-f]{16}-[A-Z]{3}\b")
+# The privacy gate in tests/test_fixture_privacy.py imports this pattern, so scrubber and gate stay equivalent.
+# After a quoted label, a quote with the same character and escape level opens a value.
+# After an unquoted label, a quote opens a value only when a letter, digit, "_", or "-" follows it.
+# The closing quote of a JSON string that ends with the label is followed by a stop character, so it is not an opener.
+# An opened value runs to the matching closing quote on the same line.
+# Exemptions apply to complete values only. The placeholder UUID prefix is the one prefix exemption.
+_ID_VALUE_CHAR = r"""[^\s"'\\,;)}\]]"""
+_ID_EXEMPT_VALUE = r"(?:<REDACTED_REQUEST_ID>|id-\d{4}|null|true|false)"
+_ID_EXEMPT_PREFIX = r"00000000-0000-4000-8000-"
+_ID_CLOSE_QUOTE = r"(?(label_quote)(?P=label_escape)(?P=label_quote)|(?P=open_escape)(?P=open_quote))"
 REQUEST_ID_LABELED_RE = re.compile(
-    rf"(\brequest[ _-]?id{_OPTIONAL_QUOTE}\s*[:=]\s*{_OPTIONAL_QUOTE})"
-    r"(?!<REDACTED_REQUEST_ID>|00000000-0000-4000-8000-|id-\d{4}\b|(?:null|true|false)\b)[^\s\"'\\,;)}\]]+",
+    rf"(\brequest[ _-]?id(?:(?P<label_escape>\\*)(?P<label_quote>[\"']))?[ \t]*[:=][ \t]*"
+    rf"(?P<open>(?(label_quote)(?P=label_escape)(?P=label_quote)"
+    rf"|(?P<open_escape>\\*)(?P<open_quote>[\"'])(?=[A-Za-z0-9_-])))?)"
+    rf"(?:(?(open)"
+    rf"(?!{_ID_EXEMPT_VALUE}{_ID_CLOSE_QUOTE}|{_ID_EXEMPT_PREFIX})(?:(?!{_ID_CLOSE_QUOTE})[^\r\n])+(?={_ID_CLOSE_QUOTE})"
+    rf"|(?!))"
+    rf"|(?!{_ID_EXEMPT_VALUE}(?!{_ID_VALUE_CHAR})|{_ID_EXEMPT_PREFIX}){_ID_VALUE_CHAR}+)",
     re.IGNORECASE,
 )
 REQUEST_ID_BARE_RE = re.compile(r"\breq_[A-Za-z0-9]{16,}")

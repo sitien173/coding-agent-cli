@@ -17,7 +17,7 @@ RECORDED_DIR = REPO_ROOT / "tests" / "fixtures" / "recorded"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.scrub_fixtures import Scrubber  # noqa: E402
+from scripts.scrub_fixtures import REQUEST_ID_LABELED_RE, Scrubber  # noqa: E402
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 SECRET_PATTERNS = (
@@ -42,11 +42,7 @@ NETWORK_ID_LEAK_PATTERNS = (
     re.compile(rf"cf-ray{_OPTIONAL_QUOTE}\s*[:=]\s*{_OPTIONAL_QUOTE}(?!<REDACTED_RAY>)[0-9A-Za-z]", re.IGNORECASE),
     re.compile(r"\b[0-9a-f]{16}-[A-Z]{3}\b"),
     re.compile(r"\breq_[A-Za-z0-9]{16,}"),
-    re.compile(
-        rf"\brequest[ _-]?id{_OPTIONAL_QUOTE}\s*[:=]\s*{_OPTIONAL_QUOTE}"
-        r"(?!<REDACTED_REQUEST_ID>|00000000-0000-4000-8000-|id-\d{4}\b|(?:null|true|false)\b)[^\s\"'\\,;)}\]]+",
-        re.IGNORECASE,
-    ),
+    REQUEST_ID_LABELED_RE,
 )
 MAX_JSON_STRING_BYTES = 8192
 MAX_HOOK_OUTPUT_CHARS = 64
@@ -380,17 +376,27 @@ _SHORT_ID_FORMS = {
     "plain_json_request_id": ('{{"request_id": "{v}"}}', '{{"request_id": "<REDACTED_REQUEST_ID>"}}'),
     "escaped_json": (r"{{\"x-request-id\": \"{v}\"}}", r"{{\"x-request-id\": \"<REDACTED_REQUEST_ID>\"}}"),
     "single_quoted": ("{{'x-request-id': '{v}'}}", "{{'x-request-id': '<REDACTED_REQUEST_ID>'}}"),
+    "text_quoted": ('request id: "{v}"', 'request id: "<REDACTED_REQUEST_ID>"'),
+    "text_equals_quoted": ('request_id="{v}"', 'request_id="<REDACTED_REQUEST_ID>"'),
+    "text_single_quoted": ("request id: '{v}'", "request id: '<REDACTED_REQUEST_ID>'"),
+    "text_in_json_string": (
+        r'{{"message": "failed, request id: \"{v}\" end"}}',
+        r'{{"message": "failed, request id: \"<REDACTED_REQUEST_ID>\" end"}}',
+    ),
 }
 
 
-@pytest.mark.parametrize("value", ["abc123", "a", "x9"])
+_SHORT_ID_VALUES = ["abc123", "a", "x9", "true-abc123", "id-1234-abc123"]
+
+
+@pytest.mark.parametrize("value", _SHORT_ID_VALUES)
 @pytest.mark.parametrize("form", list(_SHORT_ID_FORMS))
 def test_scrubber_redacts_short_labeled_request_ids(value: str, form: str) -> None:
     template, expected = _SHORT_ID_FORMS[form]
     assert _scrubber().scrub_text(template.format(v=value)) == expected.format()
 
 
-@pytest.mark.parametrize("value", ["abc123", "a", "x9"])
+@pytest.mark.parametrize("value", _SHORT_ID_VALUES)
 @pytest.mark.parametrize("form", list(_SHORT_ID_FORMS))
 def test_privacy_gate_catches_short_labeled_request_ids(value: str, form: str) -> None:
     template, expected = _SHORT_ID_FORMS[form]
@@ -418,6 +424,115 @@ def test_short_request_id_rule_keeps_placeholders_and_non_values(text: str) -> N
     kwargs = {"username": "alice", "home": "/home/alice", "hostname": "myhost", "label": "p"}
     assert _scrubber().scrub_text(text) == text
     assert not _check_text_for_leaks(text, **kwargs)
+
+
+_GATE_KWARGS = {"username": "alice", "home": "/home/alice", "hostname": "myhost", "label": "p"}
+
+_COMMA_VALUE_FORMS = {
+    "plain_json": ('{"x-request-id": "abc123, def456"}', '{"x-request-id": "<REDACTED_REQUEST_ID>"}'),
+    "plain_json_request_id": ('{"request_id": "abc123, def456"}', '{"request_id": "<REDACTED_REQUEST_ID>"}'),
+    "escaped_json": (r"{\"x-request-id\": \"abc123, def456\"}", r"{\"x-request-id\": \"<REDACTED_REQUEST_ID>\"}"),
+    "single_quoted": ("{'x-request-id': 'abc123, def456'}", "{'x-request-id': '<REDACTED_REQUEST_ID>'}"),
+    "text_quoted": ('request id: "abc123, def456" end', 'request id: "<REDACTED_REQUEST_ID>" end'),
+    "text_single_quoted": ("request id: 'abc123, def456' end", "request id: '<REDACTED_REQUEST_ID>' end"),
+    "text_in_json_string": (
+        r'{"message": "failed, request id: \"abc123, def456\" end"}',
+        r'{"message": "failed, request id: \"<REDACTED_REQUEST_ID>\" end"}',
+    ),
+    "unterminated_quote": ('{"x-request-id": "abc123', '{"x-request-id": "<REDACTED_REQUEST_ID>'),
+}
+
+
+@pytest.mark.parametrize("form", list(_COMMA_VALUE_FORMS))
+def test_scrubber_redacts_whole_quoted_request_id_with_stop_characters(form: str) -> None:
+    raw, expected = _COMMA_VALUE_FORMS[form]
+    scrubbed = _scrubber().scrub_text(raw)
+
+    assert scrubbed == expected
+    assert "def456" not in scrubbed
+
+
+@pytest.mark.parametrize("form", list(_COMMA_VALUE_FORMS))
+def test_privacy_gate_catches_whole_quoted_request_id_with_stop_characters(form: str) -> None:
+    raw, expected = _COMMA_VALUE_FORMS[form]
+    assert _check_text_for_leaks(raw, **_GATE_KWARGS)
+    assert not _check_text_for_leaks(expected, **_GATE_KWARGS)
+    if form not in ("unterminated_quote", "text_quoted", "text_single_quoted", "text_in_json_string"):
+        # The gate must flag a second token that follows a placeholder inside a closed quote.
+        assert _check_text_for_leaks(
+            expected.replace("<REDACTED_REQUEST_ID>", "<REDACTED_REQUEST_ID>, def456"), **_GATE_KWARGS
+        )
+
+
+_EXEMPT_COMPLETE_VALUES = [
+    "<REDACTED_REQUEST_ID>",
+    "id-0018",
+    "null",
+    "true",
+    "false",
+    "00000000-0000-4000-8000-feedbeef",
+]
+
+
+@pytest.mark.parametrize("value", _EXEMPT_COMPLETE_VALUES)
+@pytest.mark.parametrize("form", list(_SHORT_ID_FORMS))
+def test_exempt_complete_request_id_values_stay_unchanged(value: str, form: str) -> None:
+    text = _SHORT_ID_FORMS[form][0].format(v=value)
+
+    assert _scrubber().scrub_text(text) == text
+    assert not _check_text_for_leaks(text, **_GATE_KWARGS)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "request id:\nstatus: 401",
+        "request id: \t \nstatus: 401",
+        "request_id=\r\nstatus=401",
+        "request id:\n  status: 401",
+        '{"request_id":\n"status"}',
+    ],
+)
+def test_empty_request_id_label_does_not_cross_a_line_break(text: str) -> None:
+    assert _scrubber().scrub_text(text) == text
+    assert not _check_text_for_leaks(text, **_GATE_KWARGS)
+
+
+def test_request_id_separator_still_allows_spaces_and_tabs() -> None:
+    raw = "request id\t:\t abc123 and request_id =  def456"
+    expected = "request id\t:\t <REDACTED_REQUEST_ID> and request_id =  <REDACTED_REQUEST_ID>"
+
+    assert _scrubber().scrub_text(raw) == expected
+    assert _check_text_for_leaks(raw, **_GATE_KWARGS)
+    assert not _check_text_for_leaks(expected, **_GATE_KWARGS)
+
+
+_LABEL_ENDS_STRING_LINES = {
+    "plain_json_colon": '{"message": "upstream failed, request id:", "status": 401}',
+    "plain_json_equals": '{"message": "upstream failed, request_id=", "status": 401}',
+    "plain_json_spaced": '{"message": "upstream failed, request id: ", "status": 401}',
+    "escaped_json": r"{\"message\": \"upstream failed, request id:\", \"status\": 401}",
+    "escaped_json_equals": r"{\"message\": \"upstream failed, request_id=\", \"status\": 401}",
+    "single_quoted": "{'message': 'upstream failed, request id:', 'status': 401}",
+}
+
+
+@pytest.mark.parametrize("form", list(_LABEL_ENDS_STRING_LINES))
+def test_scrubber_keeps_json_when_a_string_ends_with_the_request_id_label(form: str) -> None:
+    line = _LABEL_ENDS_STRING_LINES[form]
+
+    assert _scrubber().scrub_text(line) == line
+
+
+@pytest.mark.parametrize("form", list(_LABEL_ENDS_STRING_LINES))
+def test_privacy_gate_accepts_json_when_a_string_ends_with_the_request_id_label(form: str) -> None:
+    assert not _check_text_for_leaks(_LABEL_ENDS_STRING_LINES[form], **_GATE_KWARGS)
+
+
+def test_scrubber_keeps_parsed_json_valid_when_a_string_ends_with_the_request_id_label() -> None:
+    line = _LABEL_ENDS_STRING_LINES["plain_json_colon"]
+
+    assert json.loads(_scrubber().scrub_text(line)) == json.loads(line)
 
 
 def test_privacy_gate_accepts_mapped_request_ids() -> None:
