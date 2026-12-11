@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
-from collections.abc import Iterable, Mapping
+import re
+import stat
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -27,6 +31,11 @@ from ..types import Diagnostic, ErrorCode, Request, Usage
 from ._common import as_int
 
 _OWNED_FLAGS = ("--json",)
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+_ROLLOUT_MAX_ENTRIES = 10_000
+_ROLLOUT_FULL_READ_BYTES = 2 * 1024 * 1024
+_ROLLOUT_TAIL_BYTES = 2 * 1024 * 1024
+_ROLLOUT_FIRST_LINE_BYTES = 64 * 1024
 _SUPPORTED_OPTIONS = ("model", "reasoning")
 _TOML_ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
 _FILE_CHANGE_MAP: dict[str, Literal["added", "modified", "deleted"]] = {
@@ -143,10 +152,156 @@ def _file_changes(item: Mapping[str, Any], entity_id: str | None) -> list[Event]
     return events
 
 
+def _codex_home(req: Request) -> Path:
+    configured = req.env.get("CODEX_HOME") or os.environ.get("CODEX_HOME")
+    if not configured:
+        return Path.home() / ".codex"
+    home = Path(configured)
+    return home if home.is_absolute() else req.cwd / home
+
+
+def _budgeted(entries: Iterator[os.DirEntry[str]], budget: list[int]) -> Iterator[os.DirEntry[str]]:
+    """Yield ``entries`` and check the budget before each take, so the iterator never gives more than the budget."""
+    while True:
+        if budget[0] <= 0:
+            raise OSError("rollout search limit reached")
+        entry = next(entries, None)
+        if entry is None:
+            return
+        budget[0] -= 1
+        yield entry
+
+
+def _numeric_folders(folder: str | os.PathLike[str], budget: list[int]) -> list[os.DirEntry[str]]:
+    """Return the numeric-named sub-folders of ``folder``, newest first. Symlinks are skipped."""
+    found: list[os.DirEntry[str]] = []
+    with os.scandir(folder) as entries:
+        for entry in _budgeted(entries, budget):
+            if entry.name.isascii() and entry.name.isdigit() and entry.is_dir(follow_symlinks=False):
+                found.append(entry)
+    return sorted(found, key=lambda entry: int(entry.name), reverse=True)
+
+
+def _find_rollout(sessions: str, session_id: str) -> str | None:
+    """Return the newest rollout file of ``session_id`` under ``sessions``, or ``None``."""
+    budget = [_ROLLOUT_MAX_ENTRIES]
+    suffix = f"-{session_id}.jsonl"
+    for year in _numeric_folders(sessions, budget):
+        for month in _numeric_folders(year.path, budget):
+            for day in _numeric_folders(month.path, budget):
+                names: list[str] = []
+                with os.scandir(day.path) as entries:
+                    try:
+                        for entry in _budgeted(entries, budget):
+                            if (
+                                entry.name.startswith("rollout-")
+                                and entry.name.endswith(suffix)
+                                and entry.is_file(follow_symlinks=False)
+                            ):
+                                names.append(entry.name)
+                    except OSError:
+                        if not names:
+                            raise
+                if names:
+                    return os.path.join(day.path, max(names))
+    return None
+
+
+def _read_up_to(fd: int, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = limit
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_rollout(path: str) -> bytes | None:
+    """Return the whole file, or its first line plus its last 2 MiB.
+
+    Return ``None`` when the path is not a regular file or when a large file has no newline in its first 64 KiB.
+    """
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if info.st_size <= _ROLLOUT_FULL_READ_BYTES:
+            return _read_up_to(fd, _ROLLOUT_FULL_READ_BYTES)
+        first, newline, _ = _read_up_to(fd, _ROLLOUT_FIRST_LINE_BYTES).partition(b"\n")
+        if not newline:
+            return None
+        os.lseek(fd, info.st_size - _ROLLOUT_TAIL_BYTES - 1, os.SEEK_SET)
+        window = _read_up_to(fd, _ROLLOUT_TAIL_BYTES + 1)
+    finally:
+        os.close(fd)
+    before, tail = window[:1], window[1:]
+    if before != b"\n":
+        tail = tail.partition(b"\n")[2]
+    return first + b"\n" + tail
+
+
+def _json_object(line: str) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _plain_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _context_from_rollout(data: bytes, session_id: str) -> tuple[int, int | None] | None:
+    """Return ``(context_used, context_window)`` from the last usable ``token_count`` line, or ``None``."""
+    lines = data.decode("utf-8", errors="replace").split("\n")[:-1]
+    meta = _json_object(lines[0]) if lines else None
+    payload = meta.get("payload") if meta is not None else None
+    if meta is None or meta.get("type") != "session_meta" or not isinstance(payload, dict):
+        return None
+    meta_id = payload.get("id")
+    if not isinstance(meta_id, str) or meta_id.lower() != session_id.lower():
+        return None
+    for line in reversed(lines[1:]):
+        event = _json_object(line)
+        payload = event.get("payload") if event is not None else None
+        if event is None or event.get("type") != "event_msg" or not isinstance(payload, dict):
+            continue
+        info = payload.get("info")
+        if payload.get("type") != "token_count" or not isinstance(info, dict):
+            continue
+        last = info.get("last_token_usage")
+        if not isinstance(last, dict):
+            continue
+        input_tokens = _plain_int(last.get("input_tokens"))
+        output_tokens = _plain_int(last.get("output_tokens"))
+        reasoning = _plain_int(last.get("reasoning_output_tokens"))
+        if input_tokens is None or output_tokens is None or reasoning is None:
+            continue
+        used = input_tokens + output_tokens - reasoning
+        if used < 0:
+            continue
+        window = as_int(info.get("model_context_window"))
+        return used, window if window is not None and window > 0 else None
+    return None
+
+
 class _CodexParser:
     """Line-by-line parser for ``codex exec --json`` JSONL output."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, requested_session: str | None = None) -> None:
+        self._requested_session = requested_session
         self._session_id: str | None = None
         self._usage = Usage()
         self._error: Diagnostic | None = None
@@ -201,10 +356,20 @@ class _CodexParser:
         return ()
 
     def finish(self, read_back: Mapping[Path, bytes]) -> Facts:
+        usage = self._usage
+        session_id = self._session_id or self._requested_session
+        if session_id is not None:
+            suffix = f"-{session_id.lower()}.jsonl"
+            for path, data in read_back.items():
+                if path.name.endswith(suffix):
+                    context = _context_from_rollout(data, session_id)
+                    if context is not None:
+                        usage = dataclasses.replace(usage, context_used=context[0], context_window=context[1])
+                    break
         return Facts(
             session_id=self._session_id,
             model=None,
-            usage=self._usage,
+            usage=usage,
             num_turns=None,
             error=self._error,
             error_text="\n".join(self._error_lines),
@@ -403,7 +568,20 @@ class CodexDriver(CliDriver):
         return Launch(argv=tuple(argv), stdin=req.prompt.encode("utf-8"))
 
     def parser(self, req: Request) -> Parser:
-        return _CodexParser()
+        return _CodexParser(requested_session=req.session_id)
+
+    def _post_exit_read_back(self, req: Request, session_id: str | None) -> Mapping[Path, bytes]:
+        if session_id is None or _UUID_RE.fullmatch(session_id) is None:
+            return {}
+        try:
+            sessions = _codex_home(req) / "sessions"
+            if not stat.S_ISDIR(os.lstat(sessions).st_mode):
+                return {}
+            path = _find_rollout(os.fspath(sessions), session_id.lower())
+            data = None if path is None else _read_rollout(path)
+        except (OSError, RuntimeError, KeyError):
+            return {}
+        return {} if path is None or data is None else {Path(path): data}
 
 
 __all__ = ["CodexDriver"]

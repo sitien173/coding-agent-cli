@@ -104,6 +104,7 @@ class AgyParser:
         self._input_total = 0
         self._output_total = 0
         self._cache_read_total = 0
+        self._context_used: int | None = None
         self._usage = Usage()
 
     def _build_usage(self) -> Usage:
@@ -111,6 +112,7 @@ class AgyParser:
             input=self._input_total if self._seen_usage else None,
             output=self._output_total if self._seen_usage else None,
             cache_read=self._cache_read_total if self._seen_usage else None,
+            context_used=self._context_used,
         )
 
     def _handle_usage(self, usage: Any, *, cumulative: bool, events: list[Event]) -> None:
@@ -121,15 +123,18 @@ class AgyParser:
         cache_read = as_int(usage.get("cache_read_tokens"))
         if any(v is not None for v in (raw_in, raw_out, cache_read)):
             self._seen_usage = True
-            # Evidenced in agy/1.5.9/shell.stdout.jsonl: total_tokens == input_tokens + output_tokens.
+            # input_tokens excludes cache_read_tokens. Evidenced in agy/1.5.9/shell.stdout.jsonl:13,
+            # where total_tokens 2235 == input_tokens 2169 + output_tokens 66 and cache_read_tokens is 7947.
             if cumulative:
-                self._input_total = raw_in or 0
+                self._input_total = (raw_in or 0) + (cache_read or 0)
                 self._output_total = raw_out or 0
                 self._cache_read_total = cache_read or 0
             else:
-                self._input_total += raw_in or 0
+                self._input_total += (raw_in or 0) + (cache_read or 0)
                 self._output_total += raw_out or 0
                 self._cache_read_total += cache_read or 0
+                if any(v is not None and v > 0 for v in (raw_in, cache_read, raw_out)):
+                    self._context_used = (raw_in or 0) + (cache_read or 0) + (raw_out or 0)
             self._usage = self._build_usage()
             events.append(UsageUpdated(usage=self._usage))
 

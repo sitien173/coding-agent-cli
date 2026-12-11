@@ -1,0 +1,5 @@
+{"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000005"}
+{"type": "item.completed", "item": {"id": "id-0001", "type": "error", "message": "Model metadata for `nonexistent-model-xyz-9999` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type": "turn.started"}
+{"type": "error", "message": "The 'nonexistent-model-xyz-9999' model is not supported when using Codex with a ChatGPT account."}
+{"type": "turn.failed", "error": {"message": "The 'nonexistent-model-xyz-9999' model is not supported when using Codex with a ChatGPT account."}}

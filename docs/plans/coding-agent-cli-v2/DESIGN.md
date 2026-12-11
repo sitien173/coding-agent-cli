@@ -73,7 +73,7 @@ Invariants new in v2:
 
 Non-goals:
 
-- Codex rollout file reading. `codex_rollout.py` is deleted.
+- Codex rollout file reading. `codex_rollout.py` is deleted. This non-goal is superseded by `docs/plans/context-used-codex-agy/DESIGN.md`.
 - A public low-level `Driver` protocol. It stays private until a non-JSONL transport such as `agy acp` or `codex app-server` is needed.
 - Authentication status in `Capabilities`.
 - Retries, fallback across agents, scheduling, persistence, config files, entry-point plugin discovery.

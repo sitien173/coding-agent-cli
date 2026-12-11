@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,7 +24,10 @@ from coding_agent_cli import (
     RequestError,
     Result,
     RunCompleted,
+    SessionIdentified,
     TextDelta,
+    Usage,
+    UsageUpdated,
     run,
 )
 from coding_agent_cli.events import Event
@@ -310,3 +313,247 @@ async def test_on_event_raising_parser_failure_propagates_not_classified() -> No
         async with asyncio.timeout(1.5):
             await run(_req("print_then_exit.py"), on_event=fail, registry=registry)
     assert not driver.tmp_paths[-1].exists()
+
+
+class _PartialThenFailMapping(Mapping[Path, bytes]):
+    """Yield a replacement for one path, then raise on the lookup of a later path."""
+
+    def __init__(self, first: Path) -> None:
+        self.first = first
+        self.second = first.with_name("later.jsonl")
+
+    def __iter__(self) -> Iterator[Path]:
+        yield self.first
+        yield self.second
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, key: Path) -> bytes:
+        if key == self.first:
+            return b"replaced"
+        raise OSError("later lookup drift")
+
+
+class _HookParser(_Parser):
+    def __init__(
+        self, events: tuple[Event, ...], facts: Facts, fail_finish: bool = False, fail_feed: bool = False
+    ) -> None:
+        super().__init__()
+        self.events = events
+        self.facts = facts
+        self.fail_finish = fail_finish
+        self.fail_feed = fail_feed
+        self.finished = False
+
+    def feed_text(self, line: str, *, stream: Literal["stdout", "stderr"]) -> Iterable[Event]:
+        if stream != "stdout":
+            return ()
+        if self.fail_feed:
+
+            def partial_then_fail() -> Iterable[Event]:
+                yield from self.events
+                raise ValueError("feed drift")
+
+            return partial_then_fail()
+        return self.events
+
+    def finish(self, read_back: Mapping[Path, bytes]) -> Facts:
+        self.finished = True
+        self.read_back = read_back
+        if self.fail_finish:
+            raise ValueError("finish drift")
+        return self.facts
+
+
+class _HookDriver(_Driver):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hook_calls: list[tuple[Request, str | None]] = []
+        self.hook_result: Mapping[Path, bytes] = {}
+        self.hook_result_for_tmp: Callable[[Path], Mapping[Path, bytes]] | None = None
+        self.hook_error: Exception | None = None
+        self.events: tuple[Event, ...] = (MessageStarted(), TextDelta(text="hi"))
+        self.facts = Facts()
+        self.missing_executable = False
+        self.fail_finish = False
+        self.fail_feed = False
+        self.hook_parsers: list[_HookParser] = []
+
+    def launch(self, req: Request, exe: Path, tmp: Path) -> Launch:
+        launch = super().launch(req, exe, tmp)
+        if self.missing_executable:
+            return Launch(argv=(str(tmp / "missing-cli"),))
+        return launch
+
+    def parser(self, req: Request) -> Parser:
+        parser = _HookParser(self.events, self.facts, self.fail_finish, self.fail_feed)
+        self.parsers.append(parser)
+        self.hook_parsers.append(parser)
+        return parser
+
+    def _post_exit_read_back(self, req: Request, session_id: str | None) -> Mapping[Path, bytes]:
+        self.hook_calls.append((req, session_id))
+        if self.hook_error is not None:
+            raise self.hook_error
+        if self.hook_result_for_tmp is not None:
+            return self.hook_result_for_tmp(self.tmp_paths[-1])
+        return self.hook_result
+
+
+def _hook_setup() -> tuple[DriverRegistry, _HookDriver]:
+    driver = _HookDriver()
+    registry = DriverRegistry(builtins=False)
+    registry.register("toy", driver)
+    return registry, driver
+
+
+async def _run_collect(registry: DriverRegistry, req: Request) -> tuple[Result, list[Event]]:
+    events: list[Event] = []
+
+    async def on_event(event: Event) -> None:
+        events.append(event)
+
+    async with asyncio.timeout(1.5):
+        result = await run(req, on_event=on_event, registry=registry)
+    return result, events
+
+
+async def test_post_exit_hook_gets_last_session_id() -> None:
+    registry, driver = _hook_setup()
+    driver.events = (*driver.events, SessionIdentified(session_id="s1"), SessionIdentified(session_id="s2"))
+    await _run_collect(registry, _req("print_then_exit.py"))
+    assert [session_id for _, session_id in driver.hook_calls] == ["s2"]
+
+
+async def test_post_exit_hook_falls_back_to_request_session_id() -> None:
+    registry, driver = _hook_setup()
+    await _run_collect(registry, _req("print_then_exit.py", session_id="resume-1"))
+    assert [session_id for _, session_id in driver.hook_calls] == ["resume-1"]
+
+
+async def test_post_exit_hook_bytes_merge_with_launch_read_back() -> None:
+    registry, driver = _hook_setup()
+    extra = Path("/hook/extra.jsonl")
+    driver.hook_result = {extra: b"hooked"}
+    async with asyncio.timeout(4):
+        result = await run(_req("unused.py", env={"TEST_MODE": "read_back"}), registry=registry)
+    assert result.outcome == Outcome.SUCCESS
+    seen = driver.parsers[-1].read_back
+    assert seen[extra] == b"hooked"
+    assert any(path != extra and data.isdigit() for path, data in seen.items())
+
+
+async def test_partial_hook_mapping_does_not_change_launch_read_back() -> None:
+    registry, driver = _hook_setup()
+    driver.hook_result_for_tmp = lambda tmp: _PartialThenFailMapping(tmp / "recorded.pid")
+    async with asyncio.timeout(4):
+        result = await run(_req("unused.py", env={"TEST_MODE": "read_back"}), registry=registry)
+    assert driver.hook_parsers[-1].finished
+    seen = driver.hook_parsers[-1].read_back
+    assert next(iter(seen.values())).isdigit()
+    assert all(data != b"replaced" for data in seen.values())
+    assert result.error is not None and result.error.code == ErrorCode.PARSER_ERROR
+    assert "OSError: later lookup drift" in result.error.message
+
+
+async def test_post_exit_hook_is_skipped_after_spawn_failure() -> None:
+    registry, driver = _hook_setup()
+    driver.missing_executable = True
+    result, _ = await _run_collect(registry, _req("print_then_exit.py"))
+    assert result.error is not None and result.error.code == ErrorCode.MISSING_CLI
+    assert driver.hook_calls == []
+    assert not driver.tmp_paths[-1].exists()
+
+
+async def test_post_exit_hook_exception_gives_parser_error_and_keeps_finish_facts() -> None:
+    registry, driver = _hook_setup()
+    driver.hook_error = OSError("read-back drift")
+    driver.facts = Facts(session_id="finish-session", usage=Usage(input=10, output=20))
+    result, _ = await _run_collect(registry, _req("print_then_exit.py"))
+    assert driver.hook_parsers[-1].finished
+    assert result.outcome == Outcome.AGENT_FATAL
+    assert result.error is not None and result.error.code == ErrorCode.PARSER_ERROR
+    assert "OSError: read-back drift" in result.error.message
+    assert result.session_id == "finish-session"
+    assert result.usage == Usage(input=10, output=20)
+    assert not driver.tmp_paths[-1].exists()
+
+
+async def test_finish_exception_and_hook_exception_are_both_reported() -> None:
+    registry, driver = _hook_setup()
+    driver.hook_error = OSError("read-back drift")
+    driver.fail_finish = True
+    result, _ = await _run_collect(registry, _req("print_then_exit.py"))
+    assert driver.hook_parsers[-1].finished
+    assert result.error is not None and result.error.code == ErrorCode.PARSER_ERROR
+    assert "ValueError: finish drift; post-exit read-back: OSError: read-back drift" in result.error.message
+
+
+async def test_mid_stream_parser_error_and_hook_exception_are_both_reported() -> None:
+    registry, driver = _hook_setup()
+    driver.hook_error = OSError("read-back drift")
+    driver.fail_feed = True
+    result, _ = await _run_collect(registry, _req("print_then_exit.py"))
+    assert result.error is not None and result.error.code == ErrorCode.PARSER_ERROR
+    assert "ValueError: feed drift; post-exit read-back: OSError: read-back drift" in result.error.message
+
+
+async def test_final_usage_update_follows_parser_events_and_precedes_run_completed() -> None:
+    registry, driver = _hook_setup()
+    early = Usage(input=1, output=2)
+    final = Usage(input=10, output=20, context_used=30)
+    driver.events = (*driver.events, UsageUpdated(usage=early))
+    driver.facts = Facts(usage=final)
+    result, events = await _run_collect(registry, _req("print_then_exit.py"))
+    updates = [event for event in events if isinstance(event, UsageUpdated)]
+    assert [event.usage for event in updates] == [early, final]
+    assert isinstance(events[-1], RunCompleted) and events[-2] is updates[-1]
+    assert isinstance(events[-3], MessageCompleted)
+    assert [event.sequence for event in events] == list(range(1, len(events) + 1))
+    assert result.usage == final
+
+
+async def test_final_usage_update_is_sent_when_no_earlier_update_exists() -> None:
+    registry, driver = _hook_setup()
+    final = Usage(input=10)
+    driver.facts = Facts(usage=final)
+    _, events = await _run_collect(registry, _req("print_then_exit.py"))
+    assert [event.usage for event in events if isinstance(event, UsageUpdated)] == [final]
+
+
+async def test_no_extra_usage_update_when_usage_equals_last_sent() -> None:
+    registry, driver = _hook_setup()
+    usage = Usage(input=10, output=20)
+    driver.events = (*driver.events, UsageUpdated(usage=usage))
+    driver.facts = Facts(usage=usage)
+    _, events = await _run_collect(registry, _req("print_then_exit.py"))
+    assert [event.usage for event in events if isinstance(event, UsageUpdated)] == [usage]
+
+
+async def test_no_usage_update_when_facts_usage_is_empty() -> None:
+    registry, driver = _hook_setup()
+    driver.events = (*driver.events, UsageUpdated(usage=Usage(input=5)))
+    driver.facts = Facts()
+    _, events = await _run_collect(registry, _req("print_then_exit.py"))
+    assert [event.usage for event in events if isinstance(event, UsageUpdated)] == [Usage(input=5)]
+    driver.events = (MessageStarted(), TextDelta(text="hi"))
+    _, events = await _run_collect(registry, _req("print_then_exit.py"))
+    assert not any(isinstance(event, UsageUpdated) for event in events)
+
+
+async def test_final_usage_update_is_sent_after_parser_error() -> None:
+    registry, driver = _hook_setup()
+    early = Usage(input=1)
+    final = Usage(input=10, output=20)
+    driver.fail_feed = True
+    driver.events = (*driver.events, UsageUpdated(usage=early))
+    driver.facts = Facts(usage=final)
+    result, events = await _run_collect(registry, _req("print_then_exit.py"))
+    assert result.error is not None and result.error.code == ErrorCode.PARSER_ERROR
+    assert "ValueError: feed drift" in result.error.message
+    assert result.usage == final
+    updates = [event for event in events if isinstance(event, UsageUpdated)]
+    assert [event.usage for event in updates] == [early, final]
+    assert isinstance(events[-1], RunCompleted) and events[-2] is updates[-1]
+    assert [event.sequence for event in events] == list(range(1, len(events) + 1))

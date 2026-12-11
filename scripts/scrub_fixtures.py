@@ -22,6 +22,34 @@ HOME_DOT_PATH_RE = re.compile(r"/home/scrubbed/\.[^\s\"',;:\)\]>\\]*")
 NVM_PATH_RE = re.compile(r"[^\s\"',;:\)\]>\\]*\.nvm/[^\s\"',;:\)\]>\\]*")
 PLUGINS_CACHE_RE = re.compile(r"plugins/cache[^\s\"',;:\)\]>\\]*")
 
+# A header name or value may be quoted, and the quote may be escaped when JSON sits inside a JSON string.
+_OPTIONAL_QUOTE = r"""(?:\\*["'])?"""
+RAY_LABELED_RE = re.compile(
+    rf"(cf-ray{_OPTIONAL_QUOTE}\s*[:=]\s*{_OPTIONAL_QUOTE})[0-9a-f]{{16}}(?:-[A-Za-z]{{3}})?", re.IGNORECASE
+)
+RAY_BARE_RE = re.compile(r"\b[0-9a-f]{16}-[A-Z]{3}\b")
+# The privacy gate in tests/test_fixture_privacy.py imports this pattern, so scrubber and gate stay equivalent.
+# After a quoted label, a quote with the same character and escape level opens a value.
+# After an unquoted label, a quote opens a value only when a letter, digit, "_", or "-" follows it.
+# The closing quote of a JSON string that ends with the label is followed by a stop character, so it is not an opener.
+# An opened value runs to the matching closing quote on the same line.
+# Exemptions apply to complete values only. The placeholder UUID prefix is the one prefix exemption.
+_ID_VALUE_CHAR = r"""[^\s"'\\,;)}\]]"""
+_ID_EXEMPT_VALUE = r"(?:<REDACTED_REQUEST_ID>|id-\d{4}|null|true|false)"
+_ID_EXEMPT_PREFIX = r"00000000-0000-4000-8000-"
+_ID_CLOSE_QUOTE = r"(?(label_quote)(?P=label_escape)(?P=label_quote)|(?P=open_escape)(?P=open_quote))"
+REQUEST_ID_LABELED_RE = re.compile(
+    rf"(\brequest[ _-]?id(?:(?P<label_escape>\\*)(?P<label_quote>[\"']))?[ \t]*[:=][ \t]*"
+    rf"(?P<open>(?(label_quote)(?P=label_escape)(?P=label_quote)"
+    rf"|(?P<open_escape>\\*)(?P<open_quote>[\"'])(?=[A-Za-z0-9_-])))?)"
+    rf"(?:(?(open)"
+    rf"(?!{_ID_EXEMPT_VALUE}{_ID_CLOSE_QUOTE}|{_ID_EXEMPT_PREFIX})(?:(?!{_ID_CLOSE_QUOTE})[^\r\n])+(?={_ID_CLOSE_QUOTE})"
+    rf"|(?!))"
+    rf"|(?!{_ID_EXEMPT_VALUE}(?!{_ID_VALUE_CHAR})|{_ID_EXEMPT_PREFIX}){_ID_VALUE_CHAR}+)",
+    re.IGNORECASE,
+)
+REQUEST_ID_BARE_RE = re.compile(r"\breq_[A-Za-z0-9]{16,}")
+
 SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}"), "<REDACTED_SECRET>"),
     (re.compile(r"sk-[A-Za-z0-9_-]{8,}"), "<REDACTED_SECRET>"),
@@ -162,6 +190,10 @@ class Scrubber:
                 out = out.replace(home, "/home/scrubbed")
         for pattern, replacement in SECRET_VALUE_PATTERNS:
             out = pattern.sub(replacement, out)
+        out = RAY_LABELED_RE.sub(r"\1<REDACTED_RAY>", out)
+        out = RAY_BARE_RE.sub("<REDACTED_RAY>", out)
+        out = REQUEST_ID_LABELED_RE.sub(r"\1<REDACTED_REQUEST_ID>", out)
+        out = REQUEST_ID_BARE_RE.sub("<REDACTED_REQUEST_ID>", out)
         out = EMAIL_RE.sub("scrubbed@example.invalid", out)
         out = AVAILABLE_SKILLS_RE.sub("<scrubbed:skills>", out)
         out = LOCATION_TAG_RE.sub("<scrubbed:location>", out)
@@ -188,6 +220,12 @@ class Scrubber:
             if isinstance(value, str) and not value:
                 return ""
             return "<REDACTED_SECRET>"
+        if isinstance(value, str) and value and key is not None:
+            header = key.lower()
+            if header == "cf-ray":
+                return "<REDACTED_RAY>"
+            if header == "x-request-id":
+                return "<REDACTED_REQUEST_ID>"
         if key in CONFIG_COLLECTION_KEYS:
             if isinstance(value, list):
                 return []

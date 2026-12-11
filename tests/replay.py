@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -32,11 +33,11 @@ def replay(
     *,
     root: Path = FIXTURES,
     text_delta_limit: int | None = None,
+    read_back: Mapping[Path, bytes] | None = None,
 ) -> tuple[tuple[Event, ...], Result]:
     directory = root / cli / version
     meta = json.loads((directory / f"{scenario}.meta.json").read_text(encoding="utf-8"))
     generated: list[Event] = []
-    read_back: dict[Path, bytes] = {}
     delta_count = 0
     stopped = False
 
@@ -77,7 +78,7 @@ def replay(
             accept(parser.feed_text(line, stream="stderr"))
             if stopped:
                 break
-    facts = parser.finish(read_back)
+    facts = parser.finish(read_back or {})
     # Same rule as CliDriver.run: the last started message wins, even when empty.
     current: list[str] = []
     for event in generated:

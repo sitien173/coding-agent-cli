@@ -15,7 +15,16 @@ from typing import Any, ClassVar, Literal, Protocol, cast, final
 
 from ._args import validate_request
 from ._transport import ParserFailure, TransportOutcome, run_transport
-from .events import Event, MessageCompleted, MessageStarted, RawEvent, RunCompleted, TextDelta
+from .events import (
+    Event,
+    MessageCompleted,
+    MessageStarted,
+    RawEvent,
+    RunCompleted,
+    SessionIdentified,
+    TextDelta,
+    UsageUpdated,
+)
 from .types import Capabilities, Diagnostic, ErrorCode, Request, Result, Usage
 
 _check_cache: dict[tuple[Path, int], Capabilities] = {}
@@ -72,6 +81,10 @@ class CliDriver(ABC):
 
     @abstractmethod
     def parser(self, req: Request) -> Parser: ...
+
+    def _post_exit_read_back(self, req: Request, session_id: str | None) -> Mapping[Path, bytes]:
+        """Return bytes that the driver reads after the process exits and before ``Parser.finish``."""
+        return {}
 
     @final
     async def check(
@@ -156,6 +169,8 @@ class CliDriver(ABC):
         request_error: Diagnostic | None = None
         cleanup_failed = False
         read_back: dict[Path, bytes] = {}
+        seen_session_id: str | None = None
+        last_usage: Usage | None = None
 
         def record_cleanup_error(function: Callable[..., Any], path: str, error: BaseException) -> None:
             nonlocal cleanup_failed
@@ -175,8 +190,12 @@ class CliDriver(ABC):
             remove_tmp()
 
         async def emit(event: Event) -> None:
-            nonlocal sequence
+            nonlocal sequence, seen_session_id, last_usage
             sequence += 1
+            if isinstance(event, SessionIdentified):
+                seen_session_id = event.session_id
+            elif isinstance(event, UsageUpdated):
+                last_usage = event.usage
             if on_event is not None:
                 result = on_event(replace(event, sequence=sequence))
                 if result is not None:
@@ -262,12 +281,29 @@ class CliDriver(ABC):
                         )
                     except _CallerFailure as exc:
                         raise exc.original from None
+                    hook_error: str | None = None
+                    if not outcome.spawn_failure:
+                        try:
+                            extra = dict(self._post_exit_read_back(req, seen_session_id or req.session_id))
+                        except Exception as exc:
+                            hook_error = f"{type(exc).__name__}: {exc}"
+                            parser_error = (
+                                hook_error
+                                if parser_error is None
+                                else f"{parser_error}; post-exit read-back: {hook_error}"
+                            )
+                        else:
+                            read_back.update(extra)
                     try:
                         facts = parser.finish(read_back)
                     except Exception as exc:
                         parser_error = f"{type(exc).__name__}: {exc}"
+                        if hook_error is not None:
+                            parser_error += f"; post-exit read-back: {hook_error}"
                     for entity_id in open_messages:
                         await emit(MessageCompleted(entity_id=entity_id))
+                    if facts.usage != Usage() and facts.usage != last_usage:
+                        await emit(UsageUpdated(usage=facts.usage))
         finally:
             remove_tmp()
 

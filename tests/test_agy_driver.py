@@ -19,6 +19,7 @@ from coding_agent_cli import (
     TextDelta,
     ToolCompleted,
     ToolStarted,
+    Usage,
     UsageUpdated,
 )
 from coding_agent_cli._drivers.agy import AgyDriver, AgyParser
@@ -457,11 +458,11 @@ def test_parser_structured_status_and_usage() -> None:
 
     usage_events = [e for e in step_events if isinstance(e, UsageUpdated)]
     assert len(usage_events) == 1
-    assert usage_events[0].usage.input == 100
+    assert usage_events[0].usage.input == 130
     assert usage_events[0].usage.output == 20
     assert usage_events[0].usage.cache_read == 30
     assert usage_events[0].usage.cache_write is None
-    assert usage_events[0].usage.context_used is None
+    assert usage_events[0].usage.context_used == 150
     assert usage_events[0].usage.context_window is None
 
     parser.feed_json(
@@ -483,7 +484,7 @@ def test_parser_structured_status_and_usage() -> None:
     assert facts.stop_reason == "error"
     assert facts.error is not None
     assert facts.error.code == ErrorCode.EXECUTION_ERROR
-    assert facts.usage.input == 100
+    assert facts.usage.input == 130
     assert facts.usage.output == 20
     assert facts.usage.cache_read == 30
 
@@ -527,13 +528,70 @@ def test_parser_unknown_result_status_is_not_treated_as_error() -> None:
 
 
 def test_replay_recorded_nonzero_cache_usage() -> None:
-    _, result = replay(AgyParser(), "agy", _AGY_VERSION, "shell")
-    assert result.usage.input == 12157
+    events, result = replay(AgyParser(), "agy", _AGY_VERSION, "shell")
+    assert result.usage.input == 20104
     assert result.usage.output == 101
     assert result.usage.cache_read == 7947
     assert result.usage.cache_write is None
-    assert result.usage.context_used is None
+    assert result.usage.context_used == 10182
     assert result.usage.context_window is None
+    usage_events = [e for e in events if isinstance(e, UsageUpdated)]
+    assert usage_events[-1].usage == result.usage
+
+
+def _done_step(index: int, usage: dict[str, int]) -> dict[str, object]:
+    return {
+        "event": "step_update",
+        "step_update": {"step_index": index, "state": "DONE", "step_type": "agent_response", "usage": usage},
+    }
+
+
+def test_parser_all_zero_done_step_keeps_context_used() -> None:
+    parser = AgyParser()
+    list(parser.feed_json(_done_step(1, {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 30})))
+    events = list(parser.feed_json(_done_step(2, {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0})))
+    usage_events = [e for e in events if isinstance(e, UsageUpdated)]
+    assert len(usage_events) == 1
+    assert usage_events[0].usage.context_used == 150
+    assert usage_events[0].usage.input == 130
+    assert parser.finish({}).usage.context_used == 150
+
+
+def test_parser_step_with_positive_counter_sets_context_used_despite_zero_sum() -> None:
+    parser = AgyParser()
+    list(parser.feed_json(_done_step(1, {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 30})))
+    events = list(parser.feed_json(_done_step(2, {"input_tokens": 10, "output_tokens": 0, "cache_read_tokens": -10})))
+    usage_events = [e for e in events if isinstance(e, UsageUpdated)]
+    assert len(usage_events) == 1
+    assert usage_events[0].usage.context_used == 0
+
+
+def test_parser_result_usage_keeps_context_used_from_last_step() -> None:
+    parser = AgyParser()
+    list(parser.feed_json(_done_step(1, {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 30})))
+    list(parser.feed_json(_done_step(2, {"input_tokens": 50, "output_tokens": 10, "cache_read_tokens": 200})))
+    events = list(
+        parser.feed_json(
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "usage": {"input_tokens": 500, "output_tokens": 40, "cache_read_tokens": 300},
+                },
+            }
+        )
+    )
+    usage_events = [e for e in events if isinstance(e, UsageUpdated)]
+    assert len(usage_events) == 1
+    assert usage_events[0].usage.input == 800
+    assert usage_events[0].usage.output == 40
+    assert usage_events[0].usage.cache_read == 300
+    assert usage_events[0].usage.context_used == 260
+    assert parser.finish({}).usage == usage_events[0].usage
+
+
+def test_parser_no_usage_gives_empty_usage() -> None:
+    assert AgyParser().finish({}).usage == Usage()
 
 
 _AGY_VERSION = "1.5.9"

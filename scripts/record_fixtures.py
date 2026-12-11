@@ -29,6 +29,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 sys.dont_write_bytecode = True
 
+from coding_agent_cli._drivers._common import as_int  # noqa: E402
+from coding_agent_cli._drivers.codex import CodexDriver, _context_from_rollout, _json_object  # noqa: E402
+from coding_agent_cli.types import Request  # noqa: E402
 from scripts.scrub_fixtures import Scrubber  # noqa: E402
 
 RECORDED_ROOT = REPO_ROOT / "tests" / "fixtures" / "recorded"
@@ -706,6 +709,98 @@ def derive_outcome_code(
     return "success", None
 
 
+_ROLLOUT_COUNTER_KEYS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+)
+_ROLLOUT_REQUIRED_KEYS = ("input_tokens", "output_tokens", "reasoning_output_tokens")
+
+
+def _plain_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _reduce_counters(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict):
+        return {}
+    return {key: n for key in _ROLLOUT_COUNTER_KEYS if (n := _plain_int(value.get(key))) is not None}
+
+
+def reduce_rollout(data: bytes, scrubber: Scrubber, *, session_id: str | None = None) -> str | None:
+    """Reduce rollout bytes to a ``session_meta`` line and integer-only ``token_count`` lines.
+
+    Follows the driver rules: line 1 is the matching ``session_meta``, an unterminated last line is
+    ignored, and a ``token_count`` line needs integer ``input_tokens``, ``output_tokens``, and
+    ``reasoning_output_tokens`` with a non-negative context. Lines are rebuilt from integers and
+    ``scrubber.map_id``, never copied. Returns ``None`` when no usable ``token_count`` line remains.
+    """
+    lines = data.decode("utf-8", errors="replace").split("\n")[:-1]
+    meta = _json_object(lines[0]) if lines else None
+    meta_payload = meta.get("payload") if meta is not None else None
+    if meta is None or meta.get("type") != "session_meta" or not isinstance(meta_payload, dict):
+        return None
+    raw_id = meta_payload.get("id")
+    if not isinstance(raw_id, str) or not raw_id:
+        return None
+    if session_id is not None and raw_id.lower() != session_id.lower():
+        return None
+    counts: list[dict[str, Any]] = []
+    for line in lines[1:]:
+        event = _json_object(line)
+        payload = event.get("payload") if event is not None else None
+        if event is None or event.get("type") != "event_msg" or not isinstance(payload, dict):
+            continue
+        info = payload.get("info")
+        if payload.get("type") != "token_count" or not isinstance(info, dict):
+            continue
+        last = _reduce_counters(info.get("last_token_usage"))
+        if any(key not in last for key in _ROLLOUT_REQUIRED_KEYS):
+            continue
+        if last["input_tokens"] + last["output_tokens"] - last["reasoning_output_tokens"] < 0:
+            continue
+        reduced: dict[str, Any] = {
+            "last_token_usage": last,
+            "total_token_usage": _reduce_counters(info.get("total_token_usage")),
+        }
+        window = as_int(info.get("model_context_window"))
+        if window is not None and window > 0:
+            reduced["model_context_window"] = window
+        counts.append(reduced)
+    if not counts:
+        return None
+    mapped = scrubber.map_id(session_id if session_id is not None else raw_id)
+    out = [{"type": "session_meta", "payload": {"id": mapped}}]
+    out.extend({"type": "event_msg", "payload": {"type": "token_count", "info": info}} for info in counts)
+    return "".join(json.dumps(item) + "\n" for item in out)
+
+
+class NoRolloutEvidence(ValueError):
+    """The rollout has no usable ``token_count`` line."""
+
+
+class RolloutMismatch(ValueError):
+    """The reduced rollout gives a different context than the source rollout."""
+
+
+def checked_rollout(data: bytes, session_id: str, scrubber: Scrubber) -> str:
+    """Return the reduced rollout.
+
+    Raises ``NoRolloutEvidence`` only when the source has no usable ``token_count``. Raises
+    ``RolloutMismatch`` when the source has a context and the reduction is missing or gives a different one.
+    """
+    expected = _context_from_rollout(data, session_id)
+    if expected is None:
+        raise NoRolloutEvidence("rollout has no usable token_count")
+    reduced = reduce_rollout(data, scrubber, session_id=session_id)
+    if reduced is None or _context_from_rollout(reduced.encode("utf-8"), scrubber.map_id(session_id)) != expected:
+        raise RolloutMismatch("reduced rollout gives a different context")
+    return reduced
+
+
 def _verified_temp_parent(repo_root: Path = REPO_ROOT) -> Path:
     temp_parent = Path(tempfile.gettempdir()).resolve()
     resolved_root = repo_root.resolve()
@@ -728,6 +823,7 @@ def record_cli(cli: str, scenarios: Sequence[str] | None = None, *, timeout_s: f
     work_root = Path(tempfile.mkdtemp(prefix=f"cac-work-{cli}-", dir=temp_parent))
 
     captures: list[RawCapture] = []
+    rollouts: dict[str, tuple[str, bytes]] = {}
     cwds: list[str] = []
     extra_literals: list[str] = [str(raw_root), str(work_root)]
     session_id = ""
@@ -781,23 +877,51 @@ def record_cli(cli: str, scenarios: Sequence[str] | None = None, *, timeout_s: f
             )
             captures.append(capture)
 
+            if cli == "codex":
+                thread_id = _extract_session_id(cli, capture.stdout_path.read_text(encoding="utf-8", errors="replace"))
+                request = Request(driver="codex", prompt="", cwd=repo, env=env or {})
+                for data in CodexDriver()._post_exit_read_back(request, thread_id).values():
+                    rollouts[scenario] = (thread_id, data)
+
             if scenario == "plain":
                 stdout_text = capture.stdout_path.read_text(encoding="utf-8", errors="replace")
                 log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
                 session_id = _extract_session_id(cli, stdout_text, log_text)
 
         out_dir = RECORDED_ROOT / cli / version
-        out_dir.mkdir(parents=True, exist_ok=True)
         scrubber = Scrubber(cwds=cwds, extra_literals=extra_literals)
 
+        # Plan every write in memory first, so a failed rollout check leaves no partial fixture set.
+        writes: list[tuple[Path, str]] = []
+        stale: list[Path] = []
         for cap in captures:
             raw_stdout_text = cap.stdout_path.read_text(encoding="utf-8", errors="replace")
             stdout_lines = raw_stdout_text.splitlines(keepends=True)
             scrubbed_stdout = "".join(scrubber.scrub_jsonl_line(line) for line in stdout_lines)
-            (out_dir / f"{cap.scenario}.stdout.jsonl").write_text(scrubbed_stdout, encoding="utf-8")
+            writes.append((out_dir / f"{cap.scenario}.stdout.jsonl", scrubbed_stdout))
+            if cli == "codex":
+                reduced_rollout: str | None = None
+                if cap.scenario in rollouts:
+                    thread_id, data = rollouts[cap.scenario]
+                    try:
+                        reduced_rollout = checked_rollout(data, thread_id, scrubber)
+                    except NoRolloutEvidence:
+                        pass
+                    except RolloutMismatch:
+                        raise RuntimeError(
+                            f"codex scenario {cap.scenario!r} rollout context differs from its reduced context"
+                        ) from None
+                completed = any(obj.get("type") == "turn.completed" for obj in _parsed_json_lines(raw_stdout_text))
+                if completed and reduced_rollout is None:
+                    raise RuntimeError(f"codex scenario {cap.scenario!r} completed a turn but has no usable rollout")
+                rollout_path = out_dir / f"{cap.scenario}.rollout.jsonl"
+                if reduced_rollout is None:
+                    stale.append(rollout_path)
+                else:
+                    writes.append((rollout_path, reduced_rollout))
 
             stderr_text = cap.stderr_path.read_text(encoding="utf-8", errors="replace")
-            (out_dir / f"{cap.scenario}.stderr.txt").write_text(scrubber.scrub_text(stderr_text), encoding="utf-8")
+            writes.append((out_dir / f"{cap.scenario}.stderr.txt", scrubber.scrub_text(stderr_text)))
 
             outcome, code = derive_outcome_code(
                 cancelled=cap.cancelled,
@@ -818,9 +942,15 @@ def record_cli(cli: str, scenarios: Sequence[str] | None = None, *, timeout_s: f
                 "outcome": outcome,
                 "code": code,
             }
-            (out_dir / f"{cap.scenario}.meta.json").write_text(
-                json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            writes.append(
+                (out_dir / f"{cap.scenario}.meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
             )
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for path in stale:
+            path.unlink(missing_ok=True)
+        for path, text in writes:
+            path.write_text(text, encoding="utf-8")
         return out_dir
     finally:
         shutil.rmtree(work_root, ignore_errors=True)
