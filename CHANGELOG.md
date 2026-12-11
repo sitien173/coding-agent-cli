@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/sitien173/coding-agent-cli/compare/v0.2.3...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* **drivers:** report context_used for the codex and agy drivers ([#9](https://github.com/sitien173/coding-agent-cli/issues/9)) ([f1d4d7f](https://github.com/sitien173/coding-agent-cli/commit/f1d4d7f30535acb3a2591cfe23259c84f6eb735a))
+
 ## [0.2.3](https://github.com/sitien173/coding-agent-cli/compare/v0.2.2...v0.2.3) (2026-11-22)
 
 
