@@ -18,6 +18,7 @@ Each `<scenario>.meta.json` holds `cli`, `version`, `version_output`, `scenario`
 |---|---|---|
 | `claude` | `2.1.296` | `2.1.296 (Claude Code)` |
 | `codex` | `0.169.0` | `codex-cli 0.169.0` |
+| `codex` | `0.173.0` | `codex-cli 0.173.0` |
 | `pi` | `1.5.2` | `1.5.2` |
 | `agy` | `1.5.9` | `1.5.9` |
 
@@ -49,6 +50,16 @@ Top-level `type` values observed:
 - `turn.completed` (`usage`) — `codex/0.169.0/plain.stdout.jsonl:6`
 - `error` (`message`) — `codex/0.169.0/invalid_model.stdout.jsonl:6`
 - `turn.failed` (`error.message`) — `codex/0.169.0/invalid_model.stdout.jsonl:7`
+
+### `codex` (`0.173.0`) reduced rollout fixture
+
+The recorder reads the Codex rollout file after each scenario exits, through `CodexDriver._post_exit_read_back`. It writes `<scenario>.rollout.jsonl` with only integers and the mapped session id. It never copies the raw rollout file.
+
+- Scenarios with a rollout file: `plain`, `shell`, `edit`, `reasoning`, `resume`. Each completed one turn. `invalid_model`, `auth_failure`, and `cancel` completed no turn and have no rollout file.
+- Line 1 is `{"type": "session_meta", "payload": {"id": <mapped id>}}`. The id equals the `thread_id` in the stdout of the same scenario (`codex/0.173.0/plain.rollout.jsonl:1`, `codex/0.173.0/plain.stdout.jsonl:1`). `resume` keeps the `plain` id.
+- Each later line is `{"type": "event_msg", "payload": {"type": "token_count", "info": {...}}}`. `info` has `last_token_usage`, `total_token_usage`, and `model_context_window`. The counters are `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens`, and `total_tokens`.
+- A `token_count` line with `info: null` is not kept.
+- The driver sets `context_used = input_tokens + output_tokens - reasoning_output_tokens` from `last_token_usage` of the last `token_count` line, and `context_window = model_context_window`. In `codex/0.173.0/shell.rollout.jsonl` the last line gives `17649 + 14 - 0 = 17663` and a window of 258400 tokens.
 
 ### `pi` (`1.5.2`)
 
