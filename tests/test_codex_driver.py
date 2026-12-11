@@ -1021,7 +1021,7 @@ def test_hook_reads_small_file_in_full(tmp_path: Path, monkeypatch: pytest.Monke
     home = tmp_path / "codex_home"
     path = _rollout_path(home)
     body = "\n".join([_meta_line(), *(json.dumps({"n": n}) for n in range(50)), _token_line()]) + "\n"
-    path.write_text(body, encoding="utf-8")
+    path.write_text(body, encoding="utf-8", newline="\n")
     assert _hook(tmp_path, CODEX_HOME=str(home)) == {path: body.encode("utf-8")}
 
 
@@ -1033,7 +1033,7 @@ def test_hook_large_file_returns_first_line_and_line_aligned_tail(
     path = _rollout_path(home)
     filler = [json.dumps({"n": n, "pad": "x" * 990}) for n in range(2300)]
     last = _token_line(input_tokens=7, output_tokens=3)
-    path.write_text("\n".join([_meta_line(), *filler, last]) + "\n", encoding="utf-8")
+    path.write_text("\n".join([_meta_line(), *filler, last]) + "\n", encoding="utf-8", newline="\n")
     size = path.stat().st_size
     assert size > 2 * 1024 * 1024
 
