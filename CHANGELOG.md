@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/sitien173/coding-agent-cli/compare/v0.3.0...v0.4.0) (2026-12-18)
+
+
+### Features
+
+* add an executor hook that runs launches outside a local child process ([#11](https://github.com/sitien173/coding-agent-cli/issues/11)) ([67a4d55](https://github.com/sitien173/coding-agent-cli/commit/67a4d55541e8e78945b3025633fddbf1e12a48b9))
+
 ## [0.3.0](https://github.com/sitien173/coding-agent-cli/compare/v0.2.3...v0.3.0) (2026-12-11)
 
 
