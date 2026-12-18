@@ -23,7 +23,7 @@ from .executor import ExecOutcome, ExecSpec, Executor
 from .registry import DriverRegistry
 from .types import Capabilities, Diagnostic, ErrorCode, Outcome, Request, Result, Usage
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "SCHEMA_VERSION",
