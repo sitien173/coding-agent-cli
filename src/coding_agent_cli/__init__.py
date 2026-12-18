@@ -19,6 +19,7 @@ from .events import (
     ToolStarted,
     UsageUpdated,
 )
+from .executor import ExecOutcome, ExecSpec, Executor
 from .registry import DriverRegistry
 from .types import Capabilities, Diagnostic, ErrorCode, Outcome, Request, Result, Usage
 
@@ -31,6 +32,9 @@ __all__ = [
     "CliDriver",
     "DriverRegistry",
     "ErrorCode",
+    "ExecOutcome",
+    "ExecSpec",
+    "Executor",
     "Event",
     "EventStream",
     "FileChanged",
