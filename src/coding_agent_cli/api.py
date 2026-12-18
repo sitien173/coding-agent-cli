@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
 
 from .events import Event
+from .executor import Executor
 from .registry import DriverRegistry
 from .types import Capabilities, Request, Result
 
@@ -32,6 +33,7 @@ async def run(
     cancel: asyncio.Event | None = None,
     on_spawn: Callable[[int], Awaitable[None] | None] | None = None,
     registry: DriverRegistry | None = None,
+    executor: Executor | None = None,
 ) -> Result:
     driver = _registry(registry).get(req.driver)
 
@@ -41,7 +43,7 @@ async def run(
             if inspect.isawaitable(result):
                 await result
 
-    return await driver.run(req, on_event=emit, cancel=cancel or asyncio.Event(), on_spawn=on_spawn)
+    return await driver.run(req, on_event=emit, cancel=cancel or asyncio.Event(), on_spawn=on_spawn, executor=executor)
 
 
 class EventStream:
@@ -183,8 +185,11 @@ async def check(
     env: Mapping[str, str] | None = None,
     refresh: bool = False,
     registry: DriverRegistry | None = None,
+    executor: Executor | None = None,
 ) -> Capabilities:
-    return await _registry(registry).get(driver).check(executable=executable, env=env, refresh=refresh)
+    return (
+        await _registry(registry).get(driver).check(executable=executable, env=env, refresh=refresh, executor=executor)
+    )
 
 
 __all__ = ["EventStream", "check", "run", "run_sync", "stream"]

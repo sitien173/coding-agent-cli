@@ -32,6 +32,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Custom executors
+
+Pass an `Executor` to `run` or `check` to execute a launch outside the local process. `which` resolves the executable using the supplied environment. `run` receives an `ExecSpec`, delivers decoded stdout and stderr lines to the callback, and returns an `ExecOutcome`. The executor must await `on_line` calls in stream order and finish delivering all lines and its own cleanup before returning or raising. The executor must honor cancellation, timeouts, line limits, stdin, and the spawn callback. It must return requested file bytes in `read_back`. The `spawn_failure` field accepts `ErrorCode` values. An unrecognized value maps to `SPAWN_FAILED`. For `check`, the executor chooses the probe directory. The `cwd` value is a placeholder, so cwd may be ignored. The temporary directory exists during the call and the library removes it afterward. The library skips local post-exit read-back for custom executors, so Codex context telemetry from local rollout files is absent.
+
 ## API
 
 The public entry points have these signatures:
@@ -44,6 +48,7 @@ async def run(
     cancel: asyncio.Event | None = None,
     on_spawn: Callable[[int], Awaitable[None] | None] | None = None,
     registry: DriverRegistry | None = None,
+    executor: Executor | None = None,
 ) -> Result: ...
 
 
@@ -72,6 +77,7 @@ async def check(
     env: Mapping[str, str] | None = None,
     refresh: bool = False,
     registry: DriverRegistry | None = None,
+    executor: Executor | None = None,
 ) -> Capabilities: ...
 ```
 
